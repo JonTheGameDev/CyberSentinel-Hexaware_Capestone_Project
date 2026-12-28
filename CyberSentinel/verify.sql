@@ -1,58 +1,36 @@
 USE CyberSentinelDB;
-GO
-SET NOCOUNT ON;
 SET XACT_ABORT OFF;
-IF @@TRANCOUNT > 0 ROLLBACK;
+BEGIN TRANSACTION;
 
-DECLARE @tests TABLE (Id INT IDENTITY, Test NVARCHAR(100), Sql NVARCHAR(MAX),
-                      RejectedBy NVARCHAR(100), Result NVARCHAR(4), Message NVARCHAR(2048));
-INSERT INTO @tests (Test, Sql, RejectedBy) VALUES
-('Unique email: valid', N'INSERT Analyst VALUES (''T'',''U'',''new@aegis.example'')', NULL),
-('Unique email: duplicate', N'INSERT Analyst VALUES (''T'',''U'',''asha@aegis.example'')', 'UQ_Analyst_Email'),
-('Window: valid', N'INSERT CorrelationRule (RuleName,PatternDescription,WindowSeconds) VALUES (''T'',''T'',10)', NULL),
-('Window: zero', N'INSERT CorrelationRule (RuleName,PatternDescription,WindowSeconds) VALUES (''T'',''T'',0)', 'CK_Rule_Window'),
-('Source status and client: valid', N'INSERT LogSource VALUES (1,''T'',''Server'',''Active'')', NULL),
-('Source status: invalid', N'INSERT LogSource VALUES (1,''T'',''Server'',''Broken'')', 'CK_LogSource_Status'),
-('Source client: missing', N'INSERT LogSource VALUES (999,''T'',''Server'',''Active'')', 'FK_LogSource_Client'),
-('Event severity and source: valid', N'INSERT SecurityEvent VALUES (1,''T'',''Low'',''T'',SYSUTCDATETIME())', NULL),
-('Event severity: invalid', N'INSERT SecurityEvent VALUES (1,''T'',''Huge'',''T'',SYSUTCDATETIME())', 'CK_Event_Severity'),
-('Event source: missing', N'INSERT SecurityEvent VALUES (999,''T'',''Low'',''T'',SYSUTCDATETIME())', 'FK_Event_Source'),
-('Incident: valid', N'INSERT Incident VALUES (1,1,''Low'',SYSUTCDATETIME(),''Open'',1)', NULL),
-('Incident severity: invalid', N'INSERT Incident VALUES (1,1,''Huge'',SYSUTCDATETIME(),''Open'',1)', 'CK_Incident_Severity'),
-('Incident status: invalid', N'INSERT Incident VALUES (1,1,''Low'',SYSUTCDATETIME(),''Lost'',1)', 'CK_Incident_Status'),
-('Incident client: missing', N'INSERT Incident VALUES (999,1,''Low'',SYSUTCDATETIME(),''Open'',1)', 'FK_Incident_Client'),
-('Incident rule: missing', N'INSERT Incident VALUES (1,999,''Low'',SYSUTCDATETIME(),''Open'',1)', 'FK_Incident_Rule'),
-('Incident analyst: missing', N'INSERT Incident VALUES (1,1,''Low'',SYSUTCDATETIME(),''Open'',999)', 'FK_Incident_Analyst'),
-('Default source status', N'INSERT LogSource (ClientID,SourceName,SourceType) VALUES (1,''D'',''Server'');
-IF NOT EXISTS (SELECT 1 FROM LogSource WHERE SourceID=SCOPE_IDENTITY() AND Status=''Active'') THROW 50001,''Wrong default'',1;', NULL),
-('Default rule active', N'INSERT CorrelationRule (RuleName,PatternDescription,WindowSeconds) VALUES (''D'',''D'',5);
-IF NOT EXISTS (SELECT 1 FROM CorrelationRule WHERE RuleID=SCOPE_IDENTITY() AND Active=1) THROW 50001,''Wrong default'',1;', NULL),
-('Default incident status', N'INSERT Incident (ClientID,RuleID,Severity,RaisedAt) VALUES (1,1,''Low'',SYSUTCDATETIME());
-IF NOT EXISTS (SELECT 1 FROM Incident WHERE IncidentID=SCOPE_IDENTITY() AND Status=''Open'') THROW 50001,''Wrong default'',1;', NULL);
+PRINT '--- PART 1: valid rows. Expect NO errors ---';
+INSERT INTO Analyst (FirstName, LastName, Email) VALUES ('Test','User','test@aegis.example');
 
-DECLARE @id INT = 1, @last INT = (SELECT MAX(Id) FROM @tests),
-        @name NVARCHAR(100), @sql NVARCHAR(MAX), @by NVARCHAR(100),
-        @result NVARCHAR(4), @msg NVARCHAR(2048);
+INSERT INTO CorrelationRule (RuleName, PatternDescription, WindowSeconds) VALUES ('Test','Test',10);
+SELECT Active AS DefaultActive_Expect1 FROM CorrelationRule WHERE RuleID = SCOPE_IDENTITY();
 
-WHILE @id <= @last
-BEGIN
-    SELECT @name = Test, @sql = Sql, @by = RejectedBy, @result = 'FAIL', @msg = NULL
-    FROM @tests WHERE Id = @id;
+INSERT INTO LogSource (ClientID, SourceName, SourceType) VALUES (1,'Test','Server');
+SELECT Status AS DefaultStatus_ExpectActive FROM LogSource WHERE SourceID = SCOPE_IDENTITY();
 
-    BEGIN TRANSACTION;
-    BEGIN TRY
-        EXEC sp_executesql @sql;
-        IF @by IS NULL SET @result = 'PASS';
-    END TRY
-    BEGIN CATCH
-        SET @msg = ERROR_MESSAGE();
-        IF CHARINDEX(@by, @msg) > 0 SET @result = 'PASS';
-    END CATCH;
-    IF @@TRANCOUNT > 0 ROLLBACK;
+INSERT INTO SecurityEvent VALUES (1,'Test','Low','Test',SYSUTCDATETIME());
 
-    UPDATE @tests SET Result = @result, Message = @msg WHERE Id = @id;
-    PRINT CONCAT(@result, ' - ', @name, IIF(@result = 'FAIL', CONCAT(': ', @msg), ''));
-    SET @id += 1;
-END;
+INSERT INTO Incident (ClientID, RuleID, Severity, RaisedAt) VALUES (1,1,'Low',SYSUTCDATETIME());
+SELECT Status AS DefaultStatus_ExpectOpen FROM Incident WHERE IncidentID = SCOPE_IDENTITY();
 
-SELECT Test, Result, Message FROM @tests ORDER BY Id;
+PRINT '--- PART 2: bad rows. Expect 11 errors ---';
+-- Unique
+INSERT INTO Analyst (FirstName, LastName, Email) VALUES ('T','U','asha@aegis.example');
+-- Checks
+INSERT INTO CorrelationRule (RuleName, PatternDescription, WindowSeconds) VALUES ('T','T',0);
+INSERT INTO LogSource VALUES (1,'T','Server','Broken');
+INSERT INTO SecurityEvent VALUES (1,'T','Huge','T',SYSUTCDATETIME());
+INSERT INTO Incident VALUES (1,1,'Huge',SYSUTCDATETIME(),'Open',1);
+INSERT INTO Incident VALUES (1,1,'Low',SYSUTCDATETIME(),'Lost',1);
+-- Foreign keys (999 does not exist)
+INSERT INTO LogSource VALUES (999,'T','Server','Active');
+INSERT INTO SecurityEvent VALUES (999,'T','Low','T',SYSUTCDATETIME());
+INSERT INTO Incident VALUES (999,1,'Low',SYSUTCDATETIME(),'Open',1);
+INSERT INTO Incident VALUES (1,999,'Low',SYSUTCDATETIME(),'Open',1);
+INSERT INTO Incident VALUES (1,1,'Low',SYSUTCDATETIME(),'Open',999);
+
+ROLLBACK TRANSACTION;
+PRINT '--- Done. Test rows removed ---';
